@@ -254,5 +254,61 @@ class VideoTransferTests(unittest.TestCase):
         self.assertEqual(self.state.snapshot().events[0].level, "failed")
 
 
+class LanAddressTests(unittest.TestCase):
+    def test_prefers_192_addresses_first(self):
+        fake_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("172.18.16.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("28.0.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.123", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.9", 0)),
+        ]
+        with patch.object(server.socket, "getaddrinfo", return_value=fake_infos):
+            self.assertEqual(
+                server.lan_addresses(),
+                ["192.168.1.123", "192.0.2.9", "172.18.16.1", "28.0.0.1"],
+            )
+
+
+class FileListSourcePathTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.database = Path(self.directory.name) / "test.sqlite3"
+        self.sample_file = Path(self.directory.name) / "demo.txt"
+        self.sample_file.write_text("hi", encoding="utf-8")
+        database_patch = patch.object(server, "DATABASE_PATH", self.database)
+        database_patch.start()
+        self.addCleanup(database_patch.stop)
+        server.initialize_database()
+        with server.DB_LOCK, server.db_connection() as db:
+            db.execute(
+                "INSERT INTO batches(id, name, created_at) VALUES (?, ?, ?)",
+                ("b1", "demo", "2026-01-01T00:00:00+00:00"),
+            )
+            db.execute(
+                """
+                INSERT INTO files(id, batch_id, source_path, display_path, kind, size, modified)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("f1", "b1", str(self.sample_file), "demo.txt", "file", 2, 0.0),
+            )
+
+    def _call_list_files(self, client_ip: str) -> dict:
+        handler = server.HfsHandler.__new__(server.HfsHandler)
+        handler.headers = HTTPMessage()
+        handler.client_address = (client_ip, 12345)
+        captured = {}
+        with patch.object(handler, "send_json", side_effect=lambda payload, *_: captured.update(payload)):
+            handler.list_files()
+        return captured
+
+    def test_source_path_only_exposed_to_local_client(self):
+        local_item = self._call_list_files("127.0.0.1")["batches"][0]["files"][0]
+        remote_item = self._call_list_files("192.168.1.50")["batches"][0]["files"][0]
+        self.assertEqual(local_item["source_path"], str(self.sample_file))
+        self.assertNotIn("source_path", remote_item)
+
+
 if __name__ == "__main__":
     unittest.main()

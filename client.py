@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -18,13 +20,14 @@ from tkinter import (
     Canvas,
     Frame,
     Label,
+    Menu,
     PanedWindow,
     PhotoImage,
     StringVar,
     Text,
     messagebox,
 )
-from tkinter.ttk import Button, Entry, Scrollbar, Style, Treeview
+from tkinter.ttk import Button, Combobox, Entry, Scrollbar, Style, Treeview
 from urllib.parse import urlparse
 
 from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -46,6 +49,31 @@ def format_bytes(value: int) -> str:
 
 def format_rate(value: int) -> str:
     return f"{format_bytes(value)}/s"
+
+
+def prioritize_hosts(hosts: list[str]) -> list[str]:
+    unique = dict.fromkeys(host for host in hosts if host)
+    return sorted(
+        unique,
+        key=lambda host: (not host.startswith("192.168."), not host.startswith("192."), host),
+    )
+
+
+def resolve_entry_directory(item: dict) -> Path | None:
+    raw_path = str(item.get("source_path") or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    return path if item.get("kind") == "directory" else path.parent
+
+
+def open_directory(directory: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(directory))
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(directory)])
+    else:
+        subprocess.Popen(["xdg-open", str(directory)])
 
 
 def collect_files(dropped_paths: list[str]) -> list[dict]:
@@ -123,6 +151,24 @@ class UploadClient:
             lightcolor=[("focus", "#ffffff")],
         )
         style.configure(
+            "Hfs.TCombobox",
+            fieldbackground="#ffffff",
+            background="#f8fafc",
+            foreground=self.colors["text"],
+            bordercolor="#c6d1dc",
+            lightcolor="#ffffff",
+            darkcolor="#c6d1dc",
+            arrowcolor=self.colors["text"],
+            padding=(5, 3),
+        )
+        style.map(
+            "Hfs.TCombobox",
+            fieldbackground=[("readonly", "#ffffff")],
+            selectbackground=[("readonly", "#ffffff")],
+            selectforeground=[("readonly", self.colors["text"])],
+            bordercolor=[("focus", "#7da2c4")],
+        )
+        style.configure(
             "Hfs.Treeview",
             background="#fbfcfd",
             foreground=self.colors["text"],
@@ -140,13 +186,14 @@ class UploadClient:
             foreground=[("selected", self.colors["text"])],
         )
         self.server_url = StringVar(value=server_url)
-        self.public_url = StringVar(value=server_url)
+        self.public_url = StringVar()
         self.port = StringVar(value=str(urlparse(server_url).port or 8765))
         self.download_limit = StringVar(value=str(download_limit_kbps))
         self.status = StringVar(value="把文件或文件夹拖到共享项目区域")
         self.summary = StringVar(value="连接: 0 | 输出: 0 B/s | 总输出: 0 B | 已登记: 0")
-        self.lan_hosts = [urlparse(url).hostname for url in lan_urls or []]
-        self.lan_hosts = [host for host in self.lan_hosts if host]
+        self.lan_hosts = prioritize_hosts(
+            [urlparse(url).hostname or "" for url in lan_urls or []]
+        )
         self.lan_address = StringVar()
         self.change_port = change_port
         self.set_download_limit = set_download_limit
@@ -155,7 +202,6 @@ class UploadClient:
         self._runtime_request_pending = False
         self._speed_history: deque[int] = deque(maxlen=90)
         self.download_limit.trace_add("write", self.on_download_limit_change)
-        self.update_lan_address(int(self.port.get()))
 
         root.title("HFS 局域网文件服务器")
         # Keep the PhotoImage alive for Tk's window/application icon.
@@ -168,8 +214,6 @@ class UploadClient:
         toolbar = Frame(root, padx=12, pady=8, bg=self.colors["toolbar"])
         toolbar.pack(fill=X)
         Label(toolbar, image=self.toolbar_icon, bg=self.colors["toolbar"]).pack(side=LEFT, padx=(0, 10))
-        Button(toolbar, text="打开网页", command=self.open_public_url, style="Hfs.TButton").pack(side=LEFT)
-        Button(toolbar, text="测试连接", command=self.test_connection, style="Hfs.TButton").pack(side=LEFT, padx=(6, 18))
         Label(toolbar, text="监听端口", bg=self.colors["toolbar"], fg=self.colors["text"]).pack(side=LEFT)
         Entry(toolbar, textvariable=self.port, width=7, style="Hfs.TEntry").pack(side=LEFT, padx=(6, 5))
         Button(toolbar, text="应用端口", command=self.apply_port, style="Hfs.TButton").pack(side=LEFT, padx=(0, 18))
@@ -181,10 +225,16 @@ class UploadClient:
         address_row = Frame(root, padx=12, pady=7, bg=self.colors["address"])
         address_row.pack(fill=X, pady=(0, 8))
         Label(address_row, text="浏览器地址", bg=self.colors["address"], fg=self.colors["text"]).pack(side=LEFT)
-        Entry(address_row, textvariable=self.public_url, style="Hfs.TEntry").pack(
-            side=LEFT, fill=X, expand=True, padx=(8, 6)
+        self.public_url_box = Combobox(
+            address_row,
+            textvariable=self.public_url,
+            style="Hfs.TCombobox",
+            state="readonly",
         )
+        self.public_url_box.pack(side=LEFT, fill=X, expand=True, padx=(8, 6))
         Button(address_row, text="复制", command=self.copy_public_url, style="Hfs.TButton").pack(side=LEFT)
+        Button(address_row, text="打开网页", command=self.open_public_url, style="Hfs.TButton").pack(side=LEFT, padx=(6, 0))
+        self.update_lan_address(int(self.port.get()))
 
         self.speed_graph = Canvas(root, height=54, bg="#10161b", highlightthickness=0)
         self.speed_graph.pack(fill=X, padx=12, pady=(0, 8))
@@ -204,17 +254,27 @@ class UploadClient:
         Button(shared_header, text="清空登记", command=self.clear_registrations, style="Hfs.TButton").pack(side=LEFT)
         shared_list = Frame(shared_panel, bg=self.colors["shared"])
         shared_list.pack(fill=BOTH, expand=True)
-        self.entry_canvas = Canvas(shared_list, highlightthickness=0, bg=self.colors["shared"])
-        scrollbar = Scrollbar(shared_list, orient="vertical", command=self.entry_canvas.yview)
-        self.entry_canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side=RIGHT, fill=Y)
-        self.entry_canvas.pack(side=LEFT, fill=BOTH, expand=True)
-        self.entry_list = Frame(self.entry_canvas, bg=self.colors["shared"])
-        self.entry_window = self.entry_canvas.create_window(
-            (0, 0), window=self.entry_list, anchor="nw"
+        self._entry_items: dict[str, dict] = {}
+        self.entry_tree = Treeview(
+            shared_list,
+            style="Hfs.Treeview",
+            columns=("item",),
+            show="",
+            selectmode="browse",
         )
-        self.entry_list.bind("<Configure>", self.update_scroll_region)
-        self.entry_canvas.bind("<Configure>", self.resize_entry_list)
+        self.entry_tree.column("item", anchor="w", stretch=True)
+        self.entry_tree.tag_configure("muted", foreground="#68757d")
+        scrollbar = Scrollbar(shared_list, orient="vertical", command=self.entry_tree.yview)
+        self.entry_tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        self.entry_tree.pack(side=LEFT, fill=BOTH, expand=True)
+
+        self.entry_menu = Menu(root, tearoff=0)
+        self.entry_menu.add_command(label="打开对应目录", command=self.open_selected_directory)
+        self.entry_menu.add_command(label="删除", command=self.delete_selected_entry)
+        self.entry_tree.bind("<Button-3>", self.on_entry_context_menu)
+        if sys.platform == "darwin":
+            self.entry_tree.bind("<Button-2>", self.on_entry_context_menu)
 
         log_header = Frame(log_panel, pady=5, bg=self.colors["log_header"])
         log_header.pack(fill=X)
@@ -268,30 +328,67 @@ class UploadClient:
         self.refresh_registered()
         self.refresh_runtime_status()
 
-    def update_scroll_region(self, event=None) -> None:
-        self.entry_canvas.configure(scrollregion=self.entry_canvas.bbox("all"))
-
-    def resize_entry_list(self, event) -> None:
-        self.entry_canvas.itemconfigure(self.entry_window, width=event.width)
-
     def clear_entry_rows(self) -> None:
-        for row in self.entry_list.winfo_children():
-            row.destroy()
+        self._entry_items.clear()
+        self.entry_tree.delete(*self.entry_tree.get_children())
 
     def add_entry_row(self, item: dict, entry_id: str | None = None) -> None:
-        row = Frame(self.entry_list, padx=10, pady=6, bg=self.colors["shared"])
-        row.pack(fill=X)
         kind = "目录" if item.get("kind") == "directory" else "文件"
         availability = "" if item.get("available", True) else " (原路径不可用)"
         text = f"[{kind}] {item.get('path', item.get('display_path', ''))}{availability}"
-        Label(row, text=text, anchor="w", bg=self.colors["shared"], fg=self.colors["text"]).pack(side=LEFT, fill=X, expand=True)
-        if entry_id:
-            Button(row, text="删除", command=lambda: self.delete_entry(entry_id), style="Hfs.TButton").pack(side=RIGHT)
+        row_id = self.entry_tree.insert("", "end", values=(text,))
+        stored = dict(item)
+        if entry_id is not None:
+            stored["id"] = entry_id
+        self._entry_items[row_id] = stored
 
     def add_message_row(self, text: str) -> None:
-        row = Frame(self.entry_list, padx=10, pady=8, bg=self.colors["shared"])
-        row.pack(fill=X)
-        Label(row, text=text, anchor="w", fg="#68757d", bg=self.colors["shared"]).pack(fill=X)
+        self.entry_tree.insert("", "end", values=(text,), tags=("muted",))
+
+    def selected_entry(self) -> dict | None:
+        selection = self.entry_tree.selection()
+        if not selection:
+            return None
+        return self._entry_items.get(selection[0])
+
+    def on_entry_context_menu(self, event) -> None:
+        row_id = self.entry_tree.identify_row(event.y)
+        if not row_id or row_id not in self._entry_items:
+            return
+        self.entry_tree.selection_set(row_id)
+        self.entry_tree.focus(row_id)
+        item = self._entry_items[row_id]
+        self.entry_menu.entryconfigure(
+            "打开对应目录",
+            state="normal" if resolve_entry_directory(item) is not None else "disabled",
+        )
+        self.entry_menu.entryconfigure(
+            "删除",
+            state="normal" if item.get("id") else "disabled",
+        )
+        try:
+            self.entry_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.entry_menu.grab_release()
+
+    def open_selected_directory(self) -> None:
+        item = self.selected_entry()
+        if item is None:
+            return
+        directory = resolve_entry_directory(item)
+        if directory is None or not directory.is_dir():
+            messagebox.showerror("打开目录失败", f"目录不存在：{directory or '未知路径'}")
+            return
+        try:
+            open_directory(directory)
+        except OSError as error:
+            messagebox.showerror("打开目录失败", str(error))
+
+    def delete_selected_entry(self) -> None:
+        item = self.selected_entry()
+        entry_id = item.get("id") if item else None
+        if entry_id:
+            self.delete_entry(entry_id)
 
     def endpoint(self, path: str) -> str:
         return f"{self.server_url.get().rstrip('/')}{path}"
@@ -303,7 +400,14 @@ class UploadClient:
         lan_urls = [f"http://{host}:{port}" for host in self.lan_hosts]
         lan_text = "、".join(lan_urls) or "未探测到"
         self.lan_address.set(f"局域网网页地址: {lan_text}")
-        self.public_url.set(lan_urls[0] if lan_urls else self.server_url.get())
+        options = list(dict.fromkeys(url for url in (*lan_urls, self.server_url.get()) if url))
+        self.public_url_box.configure(values=options)
+        current_host = urlparse(self.public_url.get()).hostname
+        selected = next(
+            (url for url in options if urlparse(url).hostname == current_host),
+            options[0] if options else "",
+        )
+        self.public_url.set(selected)
 
     def copy_public_url(self) -> None:
         self.root.clipboard_clear()
@@ -521,14 +625,15 @@ class UploadClient:
 
     def refresh_registered(self) -> None:
         endpoint = self.endpoint("/api/files")
+        headers = self.headers()
         self.status.set("正在读取已登记项目…")
         threading.Thread(
-            target=self.load_registered, args=(endpoint,), daemon=True
+            target=self.load_registered, args=(endpoint, headers), daemon=True
         ).start()
 
-    def load_registered(self, endpoint: str) -> None:
+    def load_registered(self, endpoint: str, headers: dict[str, str] | None = None) -> None:
         try:
-            data = self.get_json(endpoint)
+            data = self.get_json(endpoint, headers)
         except (OSError, ValueError, KeyError, urllib.error.HTTPError) as error:
             self.root.after(0, self.status.set, f"读取已登记项目失败: {error}")
             return
@@ -545,17 +650,6 @@ class UploadClient:
             self.add_message_row("暂无已登记项目，可以拖入文件或文件夹")
         self._registered_count = count
         self.status.set(f"已加载 {count} 个登记项目")
-
-    def test_connection(self) -> None:
-        try:
-            request = urllib.request.Request(self.endpoint("/api/health"))
-            with self.open_request(request, timeout=3) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"HTTP {response.status}")
-            self.status.set("服务器连接正常")
-        except (OSError, ValueError, RuntimeError) as error:
-            self.status.set("连接失败")
-            messagebox.showerror("连接失败", str(error))
 
     def on_drop(self, event) -> None:
         paths = list(self.root.tk.splitlist(event.data))

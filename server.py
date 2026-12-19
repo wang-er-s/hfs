@@ -136,6 +136,10 @@ def zip_url(relative: Path) -> str:
     return f"/api/download-zip?{urlencode({'path': public_url(relative)})}"
 
 
+def _lan_sort_key(address: str) -> tuple[bool, bool, str]:
+    return (not address.startswith("192.168."), not address.startswith("192."), address)
+
+
 def lan_addresses() -> list[str]:
     addresses = set()
     try:
@@ -146,7 +150,7 @@ def lan_addresses() -> list[str]:
     except OSError:
         pass
     if addresses:
-        return sorted(addresses)
+        return sorted(addresses, key=_lan_sort_key)
     for target in ("192.0.2.1", "10.255.255.1"):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -158,7 +162,7 @@ def lan_addresses() -> list[str]:
             continue
         finally:
             sock.close()
-    return sorted(addresses)
+    return sorted(addresses, key=_lan_sort_key)
 
 
 class ServerController:
@@ -485,6 +489,7 @@ class HfsHandler(BaseHTTPRequestHandler):
                 """
             ).fetchall()
 
+        include_source_path = self.registration_allowed()
         batches = {}
         for row in rows:
             batch = batches.setdefault(
@@ -504,6 +509,8 @@ class HfsHandler(BaseHTTPRequestHandler):
                 "kind": row["kind"],
                 "available": source.is_dir() if row["kind"] == "directory" else source.is_file(),
             }
+            if include_source_path:
+                item["source_path"] = row["source_path"]
             is_root_item = len(safe_relative_path(row["display_path"]).parts) == 1
             if row["kind"] == "directory":
                 item["browse_url"] = (
