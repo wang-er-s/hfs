@@ -698,7 +698,11 @@ class HfsHandler(BaseHTTPRequestHandler):
                     self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "无法读取目录或创建 ZIP")
                     return
                 self.send_open_file(
-                    output, f"{directory.name or 'folder'}.zip", output.tell(), zip_ticket=ticket
+                    output,
+                    f"{directory.name or 'folder'}.zip",
+                    output.tell(),
+                    zip_ticket=ticket,
+                    content_type="application/zip",
                 )
         except (ConnectionError, TimeoutError):
             self.close_connection = True
@@ -744,9 +748,15 @@ class HfsHandler(BaseHTTPRequestHandler):
             self.send_open_file(file_handle, source.name, os.fstat(file_handle.fileno()).st_size)
 
     def send_open_file(
-        self, file_handle: BinaryIO, name: str, size: int, *, zip_ticket: str = ""
+        self,
+        file_handle: BinaryIO,
+        name: str,
+        size: int,
+        *,
+        zip_ticket: str = "",
+        content_type: str | None = None,
     ) -> None:
-        content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        content_type = content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
         start, end = 0, max(size - 1, 0)
         status = HTTPStatus.OK
         range_header = self.headers.get("Range")
